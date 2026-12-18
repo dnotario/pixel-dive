@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Path
+import android.graphics.Rect
 import android.os.Bundle
 import android.util.Log
 import android.view.Display
@@ -22,12 +23,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import kotlin.coroutines.resume
+import kotlin.math.abs
 
 class PixelDiveAccessibilityService : AccessibilityService() {
 
@@ -112,15 +115,7 @@ class PixelDiveAccessibilityService : AccessibilityService() {
 
     fun captureScreenTree(): ScreenSnapshot {
         val (width, height, isUnfolded) = currentDisplayMetrics()
-        val roots = buildList {
-            windows?.forEach { window ->
-                val root = window.root
-                if (root != null) add(root)
-            }
-            if (isEmpty()) {
-                rootInActiveWindow?.let { add(it) }
-            }
-        }
+        val roots = activeWindowRoots()
         val (pkg, elements) = ScreenTreeExtractor.extract(roots, width, height)
         return ScreenSnapshot(
             packageName = pkg,
@@ -132,11 +127,14 @@ class PixelDiveAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Captures the current Pixel Fold display directly via AccessibilityService.takeScreenshot()
-     * (API 30+), downscales while preserving exact aspect ratio, and encodes to JPEG bytes
-     * for Gemma 4's on-device vision encoder.
+     * Captures the current Pixel Fold display via AccessibilityService.takeScreenshot() (API 30+),
+     * scales while preserving aspect ratio AND aligning width/height to multiples of 48 (Gemma 4's
+     * vision encoder patch alignment), and returns both the JPEG bytes and encoded image dimensions.
      */
-    suspend fun captureScreenshotJpeg(maxEdgePx: Int = 768, jpegQuality: Int = 78): ByteArray? {
+    suspend fun captureScreenshotJpeg(
+        maxEdgePx: Int = 768,
+        jpegQuality: Int = 82,
+    ): Triple<ByteArray, Int, Int>? {
         return withTimeoutOrNull(2500L) {
             suspendCancellableCoroutine { cont ->
                 try {
@@ -158,14 +156,16 @@ class PixelDiveAccessibilityService : AccessibilityService() {
                                     val swBitmap = hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
                                     hwBitmap.recycle()
 
-                                    val scaled = scalePreservingAspect(swBitmap, maxEdgePx)
+                                    val scaled = scaleForGemmaVision(swBitmap, maxEdgePx)
                                     if (scaled !== swBitmap) swBitmap.recycle()
 
+                                    val w = scaled.width
+                                    val h = scaled.height
                                     val out = ByteArrayOutputStream()
                                     scaled.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
                                     scaled.recycle()
 
-                                    if (cont.isActive) cont.resume(out.toByteArray())
+                                    if (cont.isActive) cont.resume(Triple(out.toByteArray(), w, h))
                                 } catch (t: Throwable) {
                                     Log.w(TAG, "Screenshot post-processing failed", t)
                                     if (cont.isActive) cont.resume(null)
@@ -186,6 +186,31 @@ class PixelDiveAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * View-tree-first click: locates the live AccessibilityNodeInfo matching [element] and invokes
+     * native ACTION_CLICK on it (or its nearest clickable parent). Falls back to dispatching a
+     * touch gesture at the node's exact screen-bounds center if ACTION_CLICK returns false.
+     */
+    suspend fun clickElement(element: ScreenElement): Pair<Boolean, String> {
+        val liveNode = findLiveNodeForElement(element, requireEditable = false)
+        if (liveNode != null) {
+            var clickableTarget: AccessibilityNodeInfo? = liveNode
+            var depth = 0
+            while (clickableTarget != null && !clickableTarget.isClickable && depth < 5) {
+                clickableTarget = clickableTarget.parent
+                depth++
+            }
+            if (clickableTarget != null && clickableTarget.isClickable) {
+                val clicked = clickableTarget.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                if (clicked) {
+                    return true to "a11y_click"
+                }
+            }
+        }
+        val tapped = tapAt(element.centerX.toFloat(), element.centerY.toFloat())
+        return tapped to if (tapped) "bounds_tap" else "failed"
+    }
+
     suspend fun tapAt(x: Float, y: Float, durationMs: Long = 65L): Boolean {
         val (w, h, _) = currentDisplayMetrics()
         val cx = x.coerceIn(1f, (w - 2).toFloat())
@@ -200,7 +225,7 @@ class PixelDiveAccessibilityService : AccessibilityService() {
         val cx = w * 0.5f
         val cy = h * 0.5f
         val (startX, startY, endX, endY) = when (direction) {
-            "down" -> floatArrayOf(cx, h * 0.72f, cx, h * 0.28f) // finger up -> page scrolls down
+            "down" -> floatArrayOf(cx, h * 0.72f, cx, h * 0.28f)
             "up" -> floatArrayOf(cx, h * 0.28f, cx, h * 0.72f)
             "right" -> floatArrayOf(w * 0.78f, cy, w * 0.22f, cy)
             "left" -> floatArrayOf(w * 0.22f, cy, w * 0.78f, cy)
@@ -215,25 +240,26 @@ class PixelDiveAccessibilityService : AccessibilityService() {
     }
 
     suspend fun typeIntoElement(element: ScreenElement, text: String, submit: Boolean): Boolean {
-        // First tap the field so it receives focus cleanly
-        tapAt(element.centerX.toFloat(), element.centerY.toFloat())
-        kotlinx.coroutines.delay(220L)
+        // Click/focus the target input via view tree first, then tap bounds if needed
+        clickElement(element)
+        delay(220L)
 
-        val targetNode = findNodeMatching(element)
-        val setOk = if (targetNode != null) {
+        val targetNode = findLiveNodeForElement(element, requireEditable = true)
+            ?: findFocusedEditableNode()
+
+        if (targetNode != null) {
+            targetNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             val args = Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
             }
             val result = targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
             if (submit) {
-                kotlinx.coroutines.delay(150L)
+                delay(160L)
                 targetNode.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
             }
-            result
-        } else {
-            false
+            return result
         }
-        return setOk
+        return false
     }
 
     fun executeGlobalActionByName(name: String): Boolean {
@@ -254,7 +280,7 @@ class PixelDiveAccessibilityService : AccessibilityService() {
         val resolveInfos = pm.queryIntentActivities(intent, PackageManager.MATCH_ALL)
         val installed = LinkedHashMap<String, String>()
         for (info in resolveInfos) {
-            val label = info.loadLabel(pm)?.toString()?.trim().orEmpty()
+            val label = info.loadLabel(pm).toString().trim()
             val pkg = info.activityInfo?.packageName.orEmpty()
             if (label.isNotBlank() && pkg.isNotBlank() && pkg != packageName) {
                 installed[label] = pkg
@@ -273,23 +299,75 @@ class PixelDiveAccessibilityService : AccessibilityService() {
 
     fun lastUiChangeTimestamp(): Long = lastContentChangeMs
 
-    private fun findNodeMatching(element: ScreenElement): AccessibilityNodeInfo? {
-        val root = rootInActiveWindow ?: return null
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
-        val rect = android.graphics.Rect()
-        var bestEditable: AccessibilityNodeInfo? = null
-        while (queue.isNotEmpty()) {
-            val cur = queue.removeFirst()
-            cur.getBoundsInScreen(rect)
-            val overlap = rect.contains(element.centerX, element.centerY)
-            if (overlap && cur.isEditable) return cur
-            if (cur.isFocused && cur.isEditable) bestEditable = cur
-            for (i in 0 until cur.childCount) {
-                cur.getChild(i)?.let { queue.add(it) }
+    private fun activeWindowRoots(): List<AccessibilityNodeInfo> {
+        return buildList {
+            windows?.forEach { window ->
+                val root = window.root
+                if (root != null && root.packageName?.toString() != packageName) {
+                    add(root)
+                }
+            }
+            if (isEmpty()) {
+                rootInActiveWindow?.let {
+                    if (it.packageName?.toString() != packageName) add(it)
+                }
             }
         }
-        return bestEditable
+    }
+
+    private fun findLiveNodeForElement(
+        element: ScreenElement,
+        requireEditable: Boolean,
+    ): AccessibilityNodeInfo? {
+        val roots = activeWindowRoots()
+        val rect = Rect()
+        var bestMatch: AccessibilityNodeInfo? = null
+        var bestScore = Int.MIN_VALUE
+
+        for (root in roots) {
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            queue.add(root)
+            while (queue.isNotEmpty()) {
+                val cur = queue.removeFirst()
+                if (!cur.isVisibleToUser) continue
+                cur.getBoundsInScreen(rect)
+
+                val dx = abs(rect.centerX() - element.centerX)
+                val dy = abs(rect.centerY() - element.centerY)
+                val dw = abs(rect.width() - element.width)
+                val dh = abs(rect.height() - element.height)
+
+                if ((!requireEditable || cur.isEditable) && dx < 80 && dy < 80) {
+                    var score = 1000 - (dx + dy) * 4 - (dw + dh)
+                    if (cur.isClickable == element.clickable) score += 120
+                    if (cur.isEditable == element.editable) score += 150
+                    if (element.resourceId.isNotBlank() && cur.viewIdResourceName == element.resourceId) {
+                        score += 500
+                    }
+                    if (element.text.isNotBlank() && cur.text?.toString()?.trim() == element.text) {
+                        score += 350
+                    }
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestMatch = cur
+                    }
+                }
+
+                for (i in 0 until cur.childCount) {
+                    cur.getChild(i)?.let { queue.add(it) }
+                }
+            }
+        }
+        return bestMatch
+    }
+
+    private fun findFocusedEditableNode(): AccessibilityNodeInfo? {
+        for (root in activeWindowRoots()) {
+            root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.let {
+                if (it.isEditable) return it
+            }
+        }
+        return null
     }
 
     private suspend fun dispatchGestureAwait(gesture: GestureDescription): Boolean {
@@ -313,13 +391,19 @@ class PixelDiveAccessibilityService : AccessibilityService() {
         } ?: false
     }
 
-    private fun scalePreservingAspect(src: Bitmap, maxEdge: Int): Bitmap {
+    /**
+     * Scales screenshots while preserving aspect ratio and rounding dimensions to multiples of 48
+     * for Gemma 4's patch-based vision encoder.
+     */
+    private fun scaleForGemmaVision(src: Bitmap, maxEdge: Int): Bitmap {
         val maxDim = maxOf(src.width, src.height)
-        if (maxDim <= maxEdge) return src
-        val ratio = maxEdge.toFloat() / maxDim.toFloat()
-        val dstW = (src.width * ratio).toInt().coerceAtLeast(1)
-        val dstH = (src.height * ratio).toInt().coerceAtLeast(1)
-        return Bitmap.createScaledBitmap(src, dstW, dstH, true)
+        val ratio = if (maxDim > maxEdge) maxEdge.toFloat() / maxDim.toFloat() else 1f
+        val rawW = (src.width * ratio).toInt().coerceAtLeast(48)
+        val rawH = (src.height * ratio).toInt().coerceAtLeast(48)
+        val alignedW = ((rawW / 48) * 48).coerceAtLeast(48)
+        val alignedH = ((rawH / 48) * 48).coerceAtLeast(48)
+        if (alignedW == src.width && alignedH == src.height) return src
+        return Bitmap.createScaledBitmap(src, alignedW, alignedH, true)
     }
 
     companion object {

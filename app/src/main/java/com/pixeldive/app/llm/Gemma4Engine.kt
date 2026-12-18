@@ -32,8 +32,9 @@ data class InferenceOutcome(
 
 /**
  * 100% on-device Gemma 4 inference engine backed by LiteRT-LM.
- * Keeps weights loaded in memory inside the Foreground Service and uses
- * LLGuidance constrained JSON decoding for reliable structured action steps.
+ * Keeps weights loaded in memory inside the Foreground Service, uses dynamic view-tree-biased
+ * JSON schemas via LLGuidance, and automatically retries unconstrained if MTP + LLGuidance
+ * hits a grammar edge case (LiteRT-LM #3944).
  */
 class Gemma4Engine(private val context: Context) {
 
@@ -65,7 +66,6 @@ class Gemma4Engine(private val context: Context) {
 
             val cacheDir = File(context.cacheDir, "litertlm_cache").apply { mkdirs() }.absolutePath
 
-            // Try preferred backend (GPU + GPU vision + Adaptive MTP), then fall back gracefully.
             val attempts: List<Triple<String, Backend, Backend?>> = when (preferredBackend) {
                 BackendMode.GPU -> listOf(
                     Triple("GPU + Vision (MTP)", Backend.GPU(), Backend.GPU()),
@@ -119,6 +119,7 @@ class Gemma4Engine(private val context: Context) {
     suspend fun decideNextAction(
         prompt: String,
         screenshotJpeg: ByteArray?,
+        jsonSchema: String = AgentProtocol.TREE_FIRST_JSON_SCHEMA,
     ): InferenceOutcome = mutex.withLock {
         withContext(Dispatchers.IO) {
             val activeEngine = engine
@@ -127,25 +128,11 @@ class Gemma4Engine(private val context: Context) {
             val startMs = System.currentTimeMillis()
             val attachImage = screenshotJpeg != null && screenshotJpeg.isNotEmpty() && visionEnabled
 
-            val convConfig = ConversationConfig(
-                systemInstruction = Contents.of(AgentProtocol.SYSTEM_PROMPT),
-                samplerConfig = SamplerConfig(
-                    topK = 32,
-                    topP = 0.9,
-                    temperature = 0.2,
-                ),
-                maxOutputToken = 256,
-                thinkingConfig = ThinkingConfig(enableThinking = false),
-                enableResponseFormat = true,
-            )
-
-            val responseFormat = ResponseFormat.json(AgentProtocol.ACTION_JSON_SCHEMA)
-
             val userMessage = if (attachImage) {
                 Message.user(
                     Contents.of(
                         listOf(
-                            Content.ImageBytes(screenshotJpeg!!),
+                            Content.ImageBytes(screenshotJpeg),
                             Content.Text(prompt),
                         ),
                     ),
@@ -154,13 +141,22 @@ class Gemma4Engine(private val context: Context) {
                 Message.user(prompt)
             }
 
-            val rawText = activeEngine.createConversation(convConfig).use { conversation ->
-                val reply = conversation.sendMessage(
-                    message = userMessage,
-                    responseFormat = responseFormat,
-                    thinkingConfig = ThinkingConfig(enableThinking = false),
+            val rawText = try {
+                runConversation(
+                    activeEngine = activeEngine,
+                    userMessage = userMessage,
+                    jsonSchema = jsonSchema,
+                    constrained = true,
                 )
-                reply.toString()
+            } catch (t: Throwable) {
+                // Defensive fallback for LiteRT-LM MTP + LLGuidance grammar edge cases (#3944)
+                Log.w(TAG, "Constrained decode failed (${t.message}); retrying unconstrained", t)
+                runConversation(
+                    activeEngine = activeEngine,
+                    userMessage = userMessage,
+                    jsonSchema = null,
+                    constrained = false,
+                )
             }
 
             val latencyMs = System.currentTimeMillis() - startMs
@@ -183,6 +179,40 @@ class Gemma4Engine(private val context: Context) {
         }
     }
 
+    private fun runConversation(
+        activeEngine: Engine,
+        userMessage: Message,
+        jsonSchema: String?,
+        constrained: Boolean,
+    ): String {
+        val convConfig = ConversationConfig(
+            systemInstruction = Contents.of(AgentProtocol.SYSTEM_PROMPT),
+            samplerConfig = SamplerConfig(
+                topK = 32,
+                topP = 0.9,
+                temperature = 0.15,
+            ),
+            maxOutputToken = 256,
+            thinkingConfig = ThinkingConfig(enableThinking = false),
+            enableResponseFormat = constrained && jsonSchema != null,
+        )
+
+        val responseFormat = if (constrained && jsonSchema != null) {
+            ResponseFormat.json(jsonSchema)
+        } else {
+            null
+        }
+
+        return activeEngine.createConversation(convConfig).use { conversation ->
+            val reply = conversation.sendMessage(
+                message = userMessage,
+                responseFormat = responseFormat,
+                thinkingConfig = ThinkingConfig(enableThinking = false),
+            )
+            reply.toString()
+        }
+    }
+
     suspend fun close() = mutex.withLock {
         withContext(Dispatchers.IO) {
             closeInternal()
@@ -190,12 +220,18 @@ class Gemma4Engine(private val context: Context) {
     }
 
     private fun closeInternal() {
-        runCatching { engine?.close() }
+        val current = engine
         engine = null
         loadedModelPath = null
         loadedBackendMode = null
         visionEnabled = false
         activeBackendDescription = "Not loaded"
+        if (current != null) {
+            try {
+                current.close()
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     companion object {

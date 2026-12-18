@@ -357,13 +357,18 @@ class AgentForegroundService : Service() {
                 )
                 forceVisionNext = false
 
-                val screenshotBytes = if (attachVision) {
-                    liveService.captureScreenshotJpeg(maxEdgePx = 768, jpegQuality = 78)
+                val screenshotResult = if (attachVision) {
+                    liveService.captureScreenshotJpeg(maxEdgePx = 768, jpegQuality = 82)
                 } else {
                     null
                 }
 
-                val snapshot = treeSnapshot.copy(screenshotJpeg = screenshotBytes)
+                val screenshotBytes = screenshotResult?.first
+                val snapshot = treeSnapshot.copy(
+                    screenshotJpeg = screenshotBytes,
+                    screenshotWidth = screenshotResult?.second ?: 0,
+                    screenshotHeight = screenshotResult?.third ?: 0,
+                )
                 val prompt = AgentProtocol.formatStepPrompt(
                     goal = goal,
                     step = step,
@@ -372,6 +377,7 @@ class AgentForegroundService : Service() {
                     recentHistory = history,
                     screenshotAttached = screenshotBytes != null,
                 )
+                val activeSchema = AgentProtocol.selectSchema(snapshot)
 
                 val appShort = shortAppLabel(snapshot.packageName)
                 AgentStateRepository.update {
@@ -382,13 +388,13 @@ class AgentForegroundService : Service() {
                         liveNarration = if (screenshotBytes != null) {
                             "Seeing $appShort with Gemma 4 vision..."
                         } else {
-                            "Reading $appShort & planning next tap..."
+                            "Reading $appShort view tree..."
                         },
                         liveSubtext = "${gemmaEngine.backendDescription} · ${if (snapshot.isUnfolded) "Fold Unfolded" else "Fold Cover"}",
                     )
                 }
 
-                val outcome = gemmaEngine.decideNextAction(prompt, screenshotBytes)
+                val outcome = gemmaEngine.decideNextAction(prompt, screenshotBytes, activeSchema)
                 val decision = outcome.decision
 
                 if (AgentStateRepository.state.value.speakNarration) {
@@ -458,12 +464,23 @@ class AgentForegroundService : Service() {
                     }
                 }
 
+                // Resolve target element with heavy view-tree bias:
+                // 1) Exact node_id match
+                // 2) If model emitted box_2d/point, snap to any clickable view-tree node within 140px
+                // 3) If node_id was missing/invalid on tap_node, recover by quoted label in narration
+                val rawPointPixels = AgentProtocol.resolveTargetPixels(decision, snapshot)
                 val targetElement = decision.nodeId?.let { id ->
                     snapshot.elements.firstOrNull { it.id == id }
+                } ?: rawPointPixels?.let { (px, py) ->
+                    AgentProtocol.snapPointToClickableElement(px, py, snapshot.elements)
+                } ?: if (decision.action == "tap_node" || decision.action == "type_text") {
+                    AgentProtocol.recoverElementFromNarration(decision, snapshot.elements)
+                } else {
+                    null
                 }
 
                 // Compute visual highlight reticle for the Gemini Live overlay
-                val highlight = buildHighlight(decision, snapshot, targetElement)
+                val highlight = buildHighlight(decision, rawPointPixels, targetElement)
 
                 // Safety Confirmation Gate for sensitive actions
                 val safetyEnabled = AgentStateRepository.state.value.safetyGateEnabled
@@ -514,7 +531,7 @@ class AgentForegroundService : Service() {
                 }
 
                 val prevChangeTs = liveService.lastUiChangeTimestamp()
-                val actionSummary = executeDecision(liveService, decision, snapshot, targetElement)
+                val actionSummary = executeDecision(liveService, decision, rawPointPixels, targetElement)
                 history.add("step $step: $actionSummary")
 
                 AgentStateRepository.appendLog(
@@ -564,70 +581,55 @@ class AgentForegroundService : Service() {
 
     private fun buildHighlight(
         decision: AgentDecision,
-        snapshot: ScreenSnapshot,
+        rawPointPixels: Pair<Float, Float>?,
         targetElement: com.pixeldive.app.agent.ScreenElement?,
     ): OverlayHighlight? {
-        return when (decision.action) {
-            "tap_node", "type_text" -> {
-                val el = targetElement ?: return null
-                OverlayHighlight(
-                    left = el.left.toFloat(),
-                    top = el.top.toFloat(),
-                    right = el.right.toFloat(),
-                    bottom = el.bottom.toFloat(),
-                    centerX = el.centerX.toFloat(),
-                    centerY = el.centerY.toFloat(),
-                    label = decision.narration,
-                    isPointTap = false,
-                )
-            }
-            "tap_point" -> {
-                val nx = decision.x ?: return null
-                val ny = decision.y ?: return null
-                val px = AgentProtocol.scaleNormalizedCoordinate(nx, snapshot.displayWidth)
-                val py = AgentProtocol.scaleNormalizedCoordinate(ny, snapshot.displayHeight)
-                OverlayHighlight(
-                    left = px - 28f,
-                    top = py - 28f,
-                    right = px + 28f,
-                    bottom = py + 28f,
-                    centerX = px,
-                    centerY = py,
-                    label = decision.narration,
-                    isPointTap = true,
-                )
-            }
-            else -> null
+        if (targetElement != null && decision.action in setOf("tap_node", "tap_box", "tap_point", "type_text")) {
+            return OverlayHighlight(
+                left = targetElement.left.toFloat(),
+                top = targetElement.top.toFloat(),
+                right = targetElement.right.toFloat(),
+                bottom = targetElement.bottom.toFloat(),
+                centerX = targetElement.centerX.toFloat(),
+                centerY = targetElement.centerY.toFloat(),
+                label = decision.narration,
+                isPointTap = false,
+            )
         }
+        if (rawPointPixels != null && decision.action in setOf("tap_box", "tap_point")) {
+            val (px, py) = rawPointPixels
+            return OverlayHighlight(
+                left = px - 28f,
+                top = py - 28f,
+                right = px + 28f,
+                bottom = py + 28f,
+                centerX = px,
+                centerY = py,
+                label = decision.narration,
+                isPointTap = true,
+            )
+        }
+        return null
     }
 
     private suspend fun executeDecision(
         service: PixelDiveAccessibilityService,
         decision: AgentDecision,
-        snapshot: ScreenSnapshot,
+        rawPointPixels: Pair<Float, Float>?,
         targetElement: com.pixeldive.app.agent.ScreenElement?,
     ): String {
         return when (decision.action) {
-            "tap_node" -> {
+            "tap_node", "tap_box", "tap_point" -> {
                 if (targetElement != null) {
-                    val ok = service.tapAt(targetElement.centerX.toFloat(), targetElement.centerY.toFloat())
-                    "tap_node[${targetElement.id}] \"${targetElement.displayLabel.take(24)}\" (${if (ok) "ok" else "failed"})"
-                } else if (decision.x != null && decision.y != null) {
-                    val px = AgentProtocol.scaleNormalizedCoordinate(decision.x, snapshot.displayWidth)
-                    val py = AgentProtocol.scaleNormalizedCoordinate(decision.y, snapshot.displayHeight)
-                    service.tapAt(px, py)
-                    "tap_point(${decision.x},${decision.y}) fallback"
+                    val (ok, method) = service.clickElement(targetElement)
+                    "view_tree[${targetElement.id}] \"${targetElement.displayLabel.take(24)}\" ($method:${if (ok) "ok" else "fail"})"
+                } else if (rawPointPixels != null) {
+                    val (px, py) = rawPointPixels
+                    val ok = service.tapAt(px, py)
+                    "vision_tap(${px.toInt()},${py.toInt()}) (${if (ok) "ok" else "fail"})"
                 } else {
-                    "tap_node skipped (node ${decision.nodeId} not found)"
+                    "${decision.action} skipped (no matching view-tree node ${decision.nodeId})"
                 }
-            }
-            "tap_point" -> {
-                val nx = decision.x ?: 500
-                val ny = decision.y ?: 500
-                val px = AgentProtocol.scaleNormalizedCoordinate(nx, snapshot.displayWidth)
-                val py = AgentProtocol.scaleNormalizedCoordinate(ny, snapshot.displayHeight)
-                val ok = service.tapAt(px, py)
-                "tap_point($nx,$ny -> ${px.toInt()},${py.toInt()}) (${if (ok) "ok" else "failed"})"
             }
             "type_text" -> {
                 val txt = decision.text.orEmpty()

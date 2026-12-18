@@ -24,26 +24,36 @@ jobs:
       - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Extract app version
+        id: ver
+        run: |
+          VERSION=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "apk=PixelDive-v${VERSION}-arm64.apk" >> "$GITHUB_OUTPUT"
+
       - name: Run unit tests and build arm64 APK
         run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
 
-      - name: Copy APK with friendly filename
-        run: cp app/build/outputs/apk/debug/app-debug.apk PixelDive-v0.1.0-arm64.apk
+      - name: Copy APK with versioned filename
+        run: cp app/build/outputs/apk/debug/app-debug.apk "${{ steps.ver.outputs.apk }}"
 
       - name: Upload APK build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PixelDive-v0.1.0-arm64
-          path: PixelDive-v0.1.0-arm64.apk
+          name: PixelDive-v${{ steps.ver.outputs.version }}-arm64
+          path: ${{ steps.ver.outputs.apk }}
 
       - name: Publish GitHub Release with direct APK download
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if gh release view v0.1.0 >/dev/null 2>&1; then
-            gh release upload v0.1.0 PixelDive-v0.1.0-arm64.apk --clobber
+          TAG="${{ steps.ver.outputs.tag }}"
+          APK="${{ steps.ver.outputs.apk }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber
           else
-            gh release create v0.1.0 PixelDive-v0.1.0-arm64.apk \
-              --title "PixelDive v0.1.0 (Pixel Fold Prototype)" \
-              --notes "100% on-device Gemma 4 screen controller for Pixel Fold (arm64-v8a) with Gemini Live-style visible overlay. Download PixelDive-v0.1.0-arm64.apk directly on your Pixel to install."
+            gh release create "$TAG" "$APK" \
+              --title "PixelDive $TAG (Pixel Fold Prototype)" \
+              --notes "100% on-device Gemma 4 screen controller for Pixel Fold (arm64-v8a). View-tree-first clicking, Gemma 4 Y-first box_2d fallback, unnormalized coordinate recovery, and Gemini Live-style overlay."
           fi

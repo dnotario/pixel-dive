@@ -70,6 +70,8 @@ data class ScreenSnapshot(
     val isUnfolded: Boolean,
     val elements: List<ScreenElement>,
     val screenshotJpeg: ByteArray? = null,
+    val screenshotWidth: Int = 0,
+    val screenshotHeight: Int = 0,
     val capturedAtMs: Long = System.currentTimeMillis(),
 ) {
     override fun equals(other: Any?): Boolean {
@@ -81,6 +83,8 @@ data class ScreenSnapshot(
             isUnfolded == other.isUnfolded &&
             elements == other.elements &&
             screenshotJpeg.contentEquals(other.screenshotJpeg) &&
+            screenshotWidth == other.screenshotWidth &&
+            screenshotHeight == other.screenshotHeight &&
             capturedAtMs == other.capturedAtMs
     }
 
@@ -91,6 +95,8 @@ data class ScreenSnapshot(
         result = 31 * result + isUnfolded.hashCode()
         result = 31 * result + elements.hashCode()
         result = 31 * result + (screenshotJpeg?.contentHashCode() ?: 0)
+        result = 31 * result + screenshotWidth
+        result = 31 * result + screenshotHeight
         result = 31 * result + capturedAtMs.hashCode()
         return result
     }
@@ -101,6 +107,7 @@ data class AgentDecision(
     val narration: String = "",
     val action: String = "wait",
     val nodeId: Int? = null,
+    val box2d: List<Int>? = null,
     val x: Int? = null,
     val y: Int? = null,
     val text: String? = null,
