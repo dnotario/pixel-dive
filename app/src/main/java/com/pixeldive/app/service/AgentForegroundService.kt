@@ -1,11 +1,13 @@
 package com.pixeldive.app.service
 
 import android.app.Notification
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.Uri
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -22,6 +24,7 @@ import com.pixeldive.app.agent.PendingConfirmation
 import com.pixeldive.app.agent.ScreenSnapshot
 import com.pixeldive.app.agent.StepLogEntry
 import com.pixeldive.app.llm.Gemma4Engine
+import com.pixeldive.app.llm.ModelDownloader
 import com.pixeldive.app.voice.OnDeviceVoiceController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -34,8 +37,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
- * Foreground service hosting the on-device Gemma 4 engine and real-time screen-control loop.
- * Keeps model weights resident in RAM/VRAM while PixelDive interacts with any foreground app.
+ * Foreground service hosting the on-device Gemma 4 engine, background-safe resumable model
+ * downloads, and the real-time screen-control + voice-steering loop.
  */
 class AgentForegroundService : Service() {
 
@@ -44,6 +47,7 @@ class AgentForegroundService : Service() {
     private lateinit var voiceController: OnDeviceVoiceController
 
     private var activeTaskJob: Job? = null
+    private var downloadJob: Job? = null
 
     @Volatile
     private var isPaused: Boolean = false
@@ -64,11 +68,13 @@ class AgentForegroundService : Service() {
 
         when (intent?.action) {
             ACTION_SHOW_OVERLAY -> {
+                val startCollapsed = intent.getBooleanExtra(EXTRA_COLLAPSED, false)
                 AgentStateRepository.update {
                     it.copy(
                         overlayVisible = true,
+                        overlayCollapsed = if (it.isRunning) it.overlayCollapsed else startCollapsed,
                         phase = if (it.isRunning) it.phase else AgentPhase.IDLE,
-                        liveNarration = if (it.isRunning) it.liveNarration else "Ready — tap MIC to tell me what to do.",
+                        liveNarration = if (it.isRunning) it.liveNarration else "Ready — tap STEER or long-press bubble to speak.",
                         liveSubtext = buildSubtext(),
                     )
                 }
@@ -83,8 +89,26 @@ class AgentForegroundService : Service() {
                 preloadModel()
             }
             ACTION_START_VOICE -> {
-                AgentStateRepository.update { it.copy(overlayVisible = true) }
+                AgentStateRepository.update { it.copy(overlayVisible = true, overlayCollapsed = false) }
                 handleMicToggle()
+            }
+            ACTION_DOWNLOAD_PRESET -> {
+                val presetId = intent.getStringExtra(EXTRA_PRESET_ID).orEmpty()
+                val preset = ModelDownloader.presetById(presetId)
+                if (preset != null) {
+                    startPresetDownload(preset)
+                }
+            }
+            ACTION_IMPORT_MODEL -> {
+                val uriStr = intent.getStringExtra(EXTRA_URI)
+                if (!uriStr.isNullOrBlank()) {
+                    startModelImport(Uri.parse(uriStr))
+                }
+            }
+            ACTION_CANCEL_DOWNLOAD -> {
+                downloadJob?.cancel()
+                downloadJob = null
+                updateNotification("PixelDive On-Device Active", "Download paused — partial file kept for resume.")
             }
             ACTION_STOP -> {
                 stopCurrentTask("Stopped.")
@@ -97,6 +121,7 @@ class AgentForegroundService : Service() {
 
     override fun onDestroy() {
         activeTaskJob?.cancel()
+        downloadJob?.cancel()
         AgentStateRepository.onStopRequested = null
         AgentStateRepository.onPauseToggleRequested = null
         AgentStateRepository.onMicRequested = null
@@ -108,6 +133,14 @@ class AgentForegroundService : Service() {
     }
 
     private fun startForegroundCompat() {
+        startForeground(
+            NOTIFICATION_ID,
+            buildNotification("PixelDive On-Device Active", "Gemma 4 local screen controller is ready."),
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+        )
+    }
+
+    private fun buildNotification(title: String, text: String, progress: Int = -1): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -121,20 +154,65 @@ class AgentForegroundService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
-        val notification: Notification = NotificationCompat.Builder(this, PixelDiveApp.CHANNEL_AGENT)
+        return NotificationCompat.Builder(this, PixelDiveApp.CHANNEL_AGENT)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle("PixelDive On-Device Active")
-            .setContentText("Gemma 4 local screen controller is ready.")
+            .setContentTitle(title)
+            .setContentText(text)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .setContentIntent(openIntent)
             .addAction(0, "Stop", stopIntent)
+            .apply {
+                if (progress in 0..100) {
+                    setProgress(100, progress, false)
+                }
+            }
             .build()
+    }
 
-        startForeground(
-            NOTIFICATION_ID,
-            notification,
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
-        )
+    private fun updateNotification(title: String, text: String, progress: Int = -1) {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        nm.notify(NOTIFICATION_ID, buildNotification(title, text, progress))
+    }
+
+    private fun startPresetDownload(preset: com.pixeldive.app.llm.GemmaModelPreset) {
+        downloadJob?.cancel()
+        downloadJob = serviceScope.launch {
+            updateNotification("Downloading ${preset.title}", "Connecting to Hugging Face...", 0)
+            var lastNotifMs = 0L
+            val result = ModelDownloader.downloadPreset(applicationContext, preset) { downloaded, total ->
+                val now = System.currentTimeMillis()
+                if (now - lastNotifMs >= 1000L) {
+                    lastNotifMs = now
+                    val dlMb = downloaded / (1024L * 1024L)
+                    if (total > 0L) {
+                        val totMb = total / (1024L * 1024L)
+                        val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
+                        updateNotification("Downloading ${preset.title}", "$dlMb / $totMb MB ($pct%)", pct)
+                    } else {
+                        updateNotification("Downloading ${preset.title}", "$dlMb MB downloaded...")
+                    }
+                }
+            }
+            if (result.isSuccess) {
+                updateNotification("PixelDive Ready", "${preset.fileName} downloaded & saved on device.")
+            } else {
+                updateNotification("PixelDive Download Paused", "Partial progress saved — open PixelDive to resume.")
+            }
+        }
+    }
+
+    private fun startModelImport(uri: Uri) {
+        downloadJob?.cancel()
+        downloadJob = serviceScope.launch {
+            updateNotification("Importing local model", "Copying .litertlm file into PixelDive storage...")
+            val result = ModelDownloader.importLocalModel(applicationContext, uri)
+            if (result.isSuccess) {
+                updateNotification("PixelDive Ready", "Model imported & ready for offline use.")
+            } else {
+                updateNotification("PixelDive Import Failed", result.exceptionOrNull()?.message ?: "Error")
+            }
+        }
     }
 
     private fun preloadModel() {
@@ -185,6 +263,10 @@ class AgentForegroundService : Service() {
             return
         }
 
+        val priorState = AgentStateRepository.state.value
+        val wasRunning = priorState.isRunning
+        val priorGoal = priorState.currentGoal
+
         // Interrupt any running loop so voice can immediately steer PixelDive!
         activeTaskJob?.cancel()
         AgentStateRepository.cancelPendingConfirmation()
@@ -193,9 +275,10 @@ class AgentForegroundService : Service() {
         AgentStateRepository.update {
             it.copy(
                 overlayVisible = true,
+                overlayCollapsed = false,
                 phase = AgentPhase.LISTENING,
                 highlight = null,
-                liveNarration = "Listening... tell me what to do",
+                liveNarration = if (wasRunning) "Steering... say your correction" else "Listening... tell me what to do",
                 liveSubtext = "On-device speech · Speak naturally",
             )
         }
@@ -214,7 +297,12 @@ class AgentForegroundService : Service() {
                 if (lower == "stop" || lower == "cancel" || lower == "never mind") {
                     stopCurrentTask("Stopped by voice command.")
                 } else {
-                    startGoal(transcript)
+                    val effectiveGoal = if (wasRunning && priorGoal.isNotBlank() && !lower.startsWith("open ")) {
+                        "$priorGoal — Steering update: $transcript"
+                    } else {
+                        transcript
+                    }
+                    startGoal(effectiveGoal)
                 }
             },
             onError = { errMsg ->
@@ -438,6 +526,16 @@ class AgentForegroundService : Service() {
                         }
                         if (AgentStateRepository.state.value.speakNarration) {
                             voiceController.speak(finalMsg)
+                        }
+                        if (AgentStateRepository.state.value.alwaysOnBubble) {
+                            serviceScope.launch {
+                                delay(3800L)
+                                if (AgentStateRepository.state.value.phase == AgentPhase.DONE) {
+                                    AgentStateRepository.update {
+                                        it.copy(phase = AgentPhase.IDLE, overlayCollapsed = true)
+                                    }
+                                }
+                            }
                         }
                         return
                     }
@@ -695,12 +793,20 @@ class AgentForegroundService : Service() {
         const val ACTION_START_GOAL = "com.pixeldive.action.START_GOAL"
         const val ACTION_START_VOICE = "com.pixeldive.action.START_VOICE"
         const val ACTION_PRELOAD_MODEL = "com.pixeldive.action.PRELOAD_MODEL"
+        const val ACTION_DOWNLOAD_PRESET = "com.pixeldive.action.DOWNLOAD_PRESET"
+        const val ACTION_IMPORT_MODEL = "com.pixeldive.action.IMPORT_MODEL"
+        const val ACTION_CANCEL_DOWNLOAD = "com.pixeldive.action.CANCEL_DOWNLOAD"
         const val ACTION_STOP = "com.pixeldive.action.STOP"
         const val EXTRA_GOAL = "extra_goal"
+        const val EXTRA_COLLAPSED = "extra_collapsed"
+        const val EXTRA_PRESET_ID = "extra_preset_id"
+        const val EXTRA_URI = "extra_uri"
 
-        fun showOverlay(context: Context) {
+        fun showOverlay(context: Context, collapsed: Boolean = false) {
             context.startForegroundService(
-                Intent(context, AgentForegroundService::class.java).setAction(ACTION_SHOW_OVERLAY),
+                Intent(context, AgentForegroundService::class.java)
+                    .setAction(ACTION_SHOW_OVERLAY)
+                    .putExtra(EXTRA_COLLAPSED, collapsed),
             )
         }
 
@@ -721,6 +827,28 @@ class AgentForegroundService : Service() {
         fun preloadModel(context: Context) {
             context.startForegroundService(
                 Intent(context, AgentForegroundService::class.java).setAction(ACTION_PRELOAD_MODEL),
+            )
+        }
+
+        fun downloadPreset(context: Context, presetId: String) {
+            context.startForegroundService(
+                Intent(context, AgentForegroundService::class.java)
+                    .setAction(ACTION_DOWNLOAD_PRESET)
+                    .putExtra(EXTRA_PRESET_ID, presetId),
+            )
+        }
+
+        fun importModel(context: Context, uri: Uri) {
+            context.startForegroundService(
+                Intent(context, AgentForegroundService::class.java)
+                    .setAction(ACTION_IMPORT_MODEL)
+                    .putExtra(EXTRA_URI, uri.toString()),
+            )
+        }
+
+        fun cancelDownload(context: Context) {
+            context.startForegroundService(
+                Intent(context, AgentForegroundService::class.java).setAction(ACTION_CANCEL_DOWNLOAD),
             )
         }
 

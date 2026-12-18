@@ -161,6 +161,8 @@ data class ModelDownloadState(
 data class AgentUiState(
     val phase: AgentPhase = AgentPhase.IDLE,
     val overlayVisible: Boolean = false,
+    val overlayCollapsed: Boolean = false,
+    val alwaysOnBubble: Boolean = false,
     val accessibilityConnected: Boolean = false,
     val modelPath: String? = null,
     val modelName: String? = null,

@@ -47,11 +47,22 @@ class PixelDiveAccessibilityService : AccessibilityService() {
         overlayController = LiveOverlayController(this, wm)
 
         val (w, h, unfolded) = currentDisplayMetrics()
+        val alwaysOn = AgentStateRepository.state.value.alwaysOnBubble
         AgentStateRepository.update {
             it.copy(
                 accessibilityConnected = true,
                 isUnfolded = unfolded,
+                overlayVisible = if (alwaysOn) true else it.overlayVisible,
+                overlayCollapsed = if (alwaysOn && !it.isRunning) true else it.overlayCollapsed,
             )
+        }
+
+        if (alwaysOn) {
+            try {
+                com.pixeldive.app.service.AgentForegroundService.showOverlay(this, collapsed = true)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Could not auto-start AgentForegroundService for Always-On bubble", t)
+            }
         }
 
         serviceScope.launch {

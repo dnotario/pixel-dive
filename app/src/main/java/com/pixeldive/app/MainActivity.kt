@@ -67,7 +67,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -92,8 +91,6 @@ import com.pixeldive.app.agent.StepLogEntry
 import com.pixeldive.app.agent.VisionMode
 import com.pixeldive.app.llm.ModelDownloader
 import com.pixeldive.app.service.AgentForegroundService
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -137,11 +134,9 @@ class MainActivity : ComponentActivity() {
 private fun PixelDiveHomeScreen() {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val scope = rememberCoroutineScope()
     val state by AgentStateRepository.state.collectAsStateWithLifecycle()
 
     var goalText by remember { mutableStateOf("") }
-    var downloadJob by remember { mutableStateOf<Job?>(null) }
 
     var hasMicPermission by remember {
         mutableStateOf(
@@ -169,10 +164,7 @@ private fun PixelDiveHomeScreen() {
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
-            downloadJob?.cancel()
-            downloadJob = scope.launch {
-                ModelDownloader.importLocalModel(context, uri)
-            }
+            AgentForegroundService.importModel(context, uri)
         }
     }
 
@@ -278,12 +270,12 @@ private fun PixelDiveHomeScreen() {
                                 },
                                 onPickLocalModel = { modelPickerLauncher.launch(arrayOf("*/*")) },
                                 onDownloadPreset = { preset ->
-                                    downloadJob?.cancel()
-                                    downloadJob = scope.launch {
-                                        ModelDownloader.downloadPreset(context, preset)
-                                    }
+                                    AgentForegroundService.downloadPreset(context, preset.id)
                                 },
-                                onCancelDownload = { downloadJob?.cancel() },
+                                onSelectExistingModel = { file ->
+                                    AgentStateRepository.setModelPath(file.absolutePath)
+                                },
+                                onCancelDownload = { AgentForegroundService.cancelDownload(context) },
                                 onPreloadModel = { AgentForegroundService.preloadModel(context) },
                             )
                             EngineSettingsCard(state = state)
@@ -309,7 +301,7 @@ private fun PixelDiveHomeScreen() {
                             (context as? ComponentActivity)?.moveTaskToBack(true)
                         },
                         onLaunchOverlay = {
-                            AgentForegroundService.showOverlay(context)
+                            AgentForegroundService.showOverlay(context, collapsed = false)
                             (context as? ComponentActivity)?.moveTaskToBack(true)
                         },
                         onStartVoice = {
@@ -344,12 +336,12 @@ private fun PixelDiveHomeScreen() {
                         },
                         onPickLocalModel = { modelPickerLauncher.launch(arrayOf("*/*")) },
                         onDownloadPreset = { preset ->
-                            downloadJob?.cancel()
-                            downloadJob = scope.launch {
-                                ModelDownloader.downloadPreset(context, preset)
-                            }
+                            AgentForegroundService.downloadPreset(context, preset.id)
                         },
-                        onCancelDownload = { downloadJob?.cancel() },
+                        onSelectExistingModel = { file ->
+                            AgentStateRepository.setModelPath(file.absolutePath)
+                        },
+                        onCancelDownload = { AgentForegroundService.cancelDownload(context) },
                         onPreloadModel = { AgentForegroundService.preloadModel(context) },
                     )
                     EngineSettingsCard(state = state)
@@ -486,6 +478,7 @@ private fun TaskCommandCard(
             }
         }
 
+        val context = LocalContext.current
         Spacer(Modifier.height(8.dp))
 
         OutlinedButton(
@@ -496,8 +489,21 @@ private fun TaskCommandCard(
         ) {
             Icon(Icons.Rounded.Visibility, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(6.dp))
-            Text("Launch Gemini Live Floating Overlay")
+            Text("Launch Gemini Live Overlay")
         }
+
+        Spacer(Modifier.height(10.dp))
+        SettingToggleRow(
+            title = "Always-On Collapsible Bubble",
+            subtitle = "Keep a tiny edge bubble over all apps — tap to expand, long-press to voice steer",
+            checked = state.alwaysOnBubble,
+            onCheckedChange = { enabled ->
+                AgentStateRepository.setAlwaysOnBubble(enabled)
+                if (enabled && state.accessibilityConnected) {
+                    AgentForegroundService.showOverlay(context, collapsed = true)
+                }
+            },
+        )
 
         Spacer(Modifier.height(10.dp))
         Text("Quick test tasks", color = TextMuted, fontSize = 12.sp)
@@ -535,9 +541,13 @@ private fun SetupChecklistCard(
     onRequestPermissions: () -> Unit,
     onPickLocalModel: () -> Unit,
     onDownloadPreset: (com.pixeldive.app.llm.GemmaModelPreset) -> Unit,
+    onSelectExistingModel: (File) -> Unit,
     onCancelDownload: () -> Unit,
     onPreloadModel: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val storageDirPath = remember { ModelDownloader.modelsDir(context).absolutePath }
+
     DarkCard(title = "On-Device Setup", icon = Icons.Rounded.Security) {
         SetupStatusRow(
             label = "1. Accessibility Controller & Overlay",
@@ -557,9 +567,9 @@ private fun SetupChecklistCard(
         SetupStatusRow(
             label = "2. Microphone & Foreground Service",
             detail = if (permsOk) {
-                "On-device voice steering & persistent service granted"
+                "On-device voice steering & background download service granted"
             } else {
-                "Needed for voice commands and keeping Gemma 4 alive"
+                "Needed for voice steering, background downloads, and Gemma 4"
             },
             ok = permsOk,
             buttonText = if (permsOk) "Granted" else "Allow",
@@ -575,11 +585,19 @@ private fun SetupChecklistCard(
             detail = if (modelOk) {
                 "${state.modelName} (${fileSizeMb} MB) · ${state.activeBackendLabel}"
             } else {
-                "Download once over Wi-Fi, pick a file, or adb push to /sdcard/Download/"
+                "Downloads run in background & resume automatically if paused"
             },
             ok = modelOk,
             buttonText = "Pick File",
             onClick = onPickLocalModel,
+        )
+
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = "Saved in: $storageDirPath",
+            color = TextMuted,
+            fontSize = 10.5.sp,
+            fontFamily = FontFamily.Monospace,
         )
 
         if (modelOk) {
@@ -602,7 +620,7 @@ private fun SetupChecklistCard(
             val dlMb = dl.downloadedBytes / (1024L * 1024L)
             val totalMb = if (dl.totalBytes > 0) dl.totalBytes / (1024L * 1024L) else -1L
             Text(
-                text = if (totalMb > 0) "${dl.modelLabel}: $dlMb / $totalMb MB" else "${dl.modelLabel}: $dlMb MB",
+                text = if (totalMb > 0) "${dl.modelLabel}: $dlMb / $totalMb MB (safe to leave app)" else "${dl.modelLabel}: $dlMb MB (safe to leave app)",
                 color = AccentCyan,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
@@ -619,39 +637,90 @@ private fun SetupChecklistCard(
             }
             Spacer(Modifier.height(6.dp))
             OutlinedButton(onClick = onCancelDownload) {
-                Text("Cancel Download")
+                Text("Pause Download (Keeps Progress)")
             }
         } else {
             state.downloadState.error?.let { err ->
                 Spacer(Modifier.height(6.dp))
-                Text("Download error: $err", color = AccentRose, fontSize = 12.sp)
+                Text("Download paused: $err", color = AccentAmber, fontSize = 12.sp)
             }
             Spacer(Modifier.height(10.dp))
-            Text("One-tap Apache 2.0 Gemma 4 downloads (Wi-Fi recommended):", color = TextMuted, fontSize = 12.sp)
+            Text("Gemma 4 Apache 2.0 Models (background-safe & resumable):", color = TextMuted, fontSize = 12.sp)
             Spacer(Modifier.height(6.dp))
             ModelDownloader.PRESETS.forEach { preset ->
+                val existingFile = ModelDownloader.findExistingPresetFile(context, preset)
+                val isSelected = existingFile != null && state.modelPath == existingFile.absolutePath
+                val partialMb = if (existingFile == null) {
+                    ModelDownloader.partialBytesForPreset(context, preset) / (1024L * 1024L)
+                } else {
+                    0L
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(vertical = 4.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(Color(0xFF0F172A))
-                        .border(1.dp, CardBorder, RoundedCornerShape(12.dp))
+                        .border(
+                            1.dp,
+                            if (isSelected) AccentEmerald else CardBorder,
+                            RoundedCornerShape(12.dp),
+                        )
                         .padding(10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(preset.title, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                        Text(preset.subtitle, color = TextMuted, fontSize = 11.sp)
+                        val sub = when {
+                            isSelected -> "Downloaded (${existingFile!!.length() / (1024L * 1024L)} MB) · Active"
+                            existingFile != null -> "Downloaded (${existingFile.length() / (1024L * 1024L)} MB) · Tap Use"
+                            partialMb > 0L -> "Paused at $partialMb MB — tap Resume to continue"
+                            else -> preset.subtitle
+                        }
+                        Text(
+                            text = sub,
+                            color = when {
+                                isSelected -> AccentEmerald
+                                partialMb > 0L -> AccentAmber
+                                else -> TextMuted
+                            },
+                            fontSize = 11.sp,
+                        )
                     }
                     Spacer(Modifier.width(8.dp))
-                    Button(
-                        onClick = { onDownloadPreset(preset) },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E3A8A), contentColor = Color.White),
-                    ) {
-                        Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Get", fontSize = 12.sp)
+                    when {
+                        isSelected -> {
+                            Surface(color = Color(0xFF064E3B), shape = RoundedCornerShape(50)) {
+                                Text(
+                                    text = "Active",
+                                    color = AccentEmerald,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
+                        existingFile != null -> {
+                            Button(
+                                onClick = { onSelectExistingModel(existingFile) },
+                                colors = ButtonDefaults.buttonColors(containerColor = AccentEmerald, contentColor = Color(0xFF04111E)),
+                            ) {
+                                Text("Use", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        else -> {
+                            Button(
+                                onClick = { onDownloadPreset(preset) },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (partialMb > 0L) AccentAmber else Color(0xFF1E3A8A),
+                                    contentColor = if (partialMb > 0L) Color(0xFF04111E) else Color.White,
+                                ),
+                            ) {
+                                Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (partialMb > 0L) "Resume" else "Get", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
                     }
                 }
             }

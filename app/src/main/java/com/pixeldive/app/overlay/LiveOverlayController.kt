@@ -14,6 +14,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.pixeldive.app.agent.AgentPhase
@@ -24,10 +25,14 @@ import kotlin.math.abs
 /**
  * Manages the two TYPE_ACCESSIBILITY_OVERLAY windows:
  * 1) EdgeGlowCanvasView — full-screen non-touchable Gemini Live aura + target reticle.
- * 2) Live Status Pill — draggable glassmorphic pill showing real-time narration, mic, pause/stop,
- *    and inline Allow/Cancel confirmation cards.
+ * 2) Collapsible Floating Control Window:
+ *    - Collapsed mode: compact 54dp draggable Gemini Live bubble snapped to left/right screen edge.
+ *      * Tap to expand status pill
+ *      * Long-press to immediately voice-steer (interrupt & speak)
+ *    - Expanded mode: glassmorphic Gemini Live pill with live narration, STEER (mic), PAUSE/RESUME,
+ *      STOP, collapse button, and inline Allow/Cancel safety confirmation bar.
  *
- * Automatically adapts layout bounds when the Pixel Fold folds or unfolds.
+ * Adapts automatically when folding or unfolding the Pixel Fold.
  */
 class LiveOverlayController(
     private val context: Context,
@@ -37,9 +42,17 @@ class LiveOverlayController(
     private val density = context.resources.displayMetrics.density
 
     private var edgeView: EdgeGlowCanvasView? = null
-    private var pillRoot: LinearLayout? = null
-    private var pillParams: WindowManager.LayoutParams? = null
+    private var containerRoot: FrameLayout? = null
+    private var containerParams: WindowManager.LayoutParams? = null
 
+    // Collapsed compact bubble views
+    private var bubbleView: FrameLayout? = null
+    private var bubbleBg: GradientDrawable? = null
+    private var bubbleOrbView: GeminiLiveOrbView? = null
+
+    // Expanded status pill views
+    private var pillRoot: LinearLayout? = null
+    private var pillBackground: GradientDrawable? = null
     private var orbView: GeminiLiveOrbView? = null
     private var badgeText: TextView? = null
     private var narrationText: TextView? = null
@@ -47,42 +60,31 @@ class LiveOverlayController(
     private var micButton: TextView? = null
     private var pauseButton: TextView? = null
     private var stopButton: TextView? = null
+    private var collapseButton: TextView? = null
     private var confirmRow: LinearLayout? = null
-    private var confirmAllowButton: TextView? = null
-    private var confirmCancelButton: TextView? = null
-    private var pillBackground: GradientDrawable? = null
 
     private var isShowing = false
+    private var renderedCollapsed: Boolean? = null
     private var latestState: AgentUiState = AgentUiState()
 
-    fun show() {
-        mainHandler.post {
-            if (isShowing) return@post
-            attachEdgeOverlay()
-            attachStatusPill()
-            isShowing = true
-            applyStateOnMain(latestState)
-        }
-    }
-
-    fun hide() {
-        mainHandler.post {
-            if (!isShowing) return@post
-            detachViews()
-            isShowing = false
-        }
-    }
+    // Remember independent positions for collapsed bubble vs expanded pill
+    private var bubbleOnRightEdge: Boolean = true
+    private var bubbleY: Int = dp(180)
+    private var pillY: Int = dp(48)
 
     fun updateState(state: AgentUiState) {
         latestState = state
         mainHandler.post {
-            if (state.overlayVisible && !isShowing) {
+            val shouldShow = state.overlayVisible || state.alwaysOnBubble
+            if (shouldShow && !isShowing) {
                 attachEdgeOverlay()
-                attachStatusPill()
+                attachFloatingContainer()
                 isShowing = true
-            } else if (!state.overlayVisible && isShowing) {
+                renderedCollapsed = null
+            } else if (!shouldShow && isShowing) {
                 detachViews()
                 isShowing = false
+                renderedCollapsed = null
                 return@post
             }
             if (isShowing) {
@@ -94,13 +96,7 @@ class LiveOverlayController(
     fun onFoldOrScreenChanged() {
         mainHandler.post {
             if (!isShowing) return@post
-            val params = pillParams ?: return@post
-            val root = pillRoot ?: return@post
-            val bounds = windowManager.currentWindowMetrics.bounds
-            val maxWidth = computePillWidth(bounds.width())
-            params.width = maxWidth
-            params.y = params.y.coerceIn(dp(24), (bounds.height() - dp(160)).coerceAtLeast(dp(48)))
-            runCatching { windowManager.updateViewLayout(root, params) }
+            applyLayoutModeOnMain(forceUpdate = true)
         }
     }
 
@@ -108,6 +104,7 @@ class LiveOverlayController(
         mainHandler.post {
             detachViews()
             isShowing = false
+            renderedCollapsed = null
         }
     }
 
@@ -130,35 +127,164 @@ class LiveOverlayController(
         edgeView = view
     }
 
-    @SuppressLint("ClickableViewAccessibility")
-    private fun attachStatusPill() {
-        val bounds = windowManager.currentWindowMetrics.bounds
-        val pillWidth = computePillWidth(bounds.width())
+    private fun attachFloatingContainer() {
+        val root = FrameLayout(context)
+        val bubble = buildCollapsedBubble()
+        val pill = buildExpandedPill()
+        root.addView(bubble)
+        root.addView(pill)
 
+        val bounds = windowManager.currentWindowMetrics.bounds
+        val params = WindowManager.LayoutParams(
+            computePillWidth(bounds.width()),
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = pillY
+        }
+
+        windowManager.addView(root, params)
+        containerRoot = root
+        containerParams = params
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun buildCollapsedBubble(): FrameLayout {
+        val bg = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.argb(238, 12, 18, 34))
+            setStroke(dp(2f), Color.rgb(56, 189, 248))
+        }
+        bubbleBg = bg
+
+        val orb = GeminiLiveOrbView(context).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(42), dp(42), Gravity.CENTER)
+        }
+        bubbleOrbView = orb
+
+        val wrapper = FrameLayout(context).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(54), dp(54))
+            background = bg
+            elevation = dp(10).toFloat()
+            addView(orb)
+        }
+
+        var startX = 0
+        var startY = 0
+        var downRawX = 0f
+        var downRawY = 0f
+        var dragging = false
+        var longPressTriggered = false
+
+        val longPressRunnable = Runnable {
+            if (!dragging) {
+                longPressTriggered = true
+                // Long-press bubble to immediately voice-steer!
+                AgentStateRepository.setOverlayCollapsed(false)
+                AgentStateRepository.onMicRequested?.invoke()
+            }
+        }
+
+        wrapper.setOnTouchListener { _, event ->
+            val params = containerParams ?: return@setOnTouchListener false
+            val root = containerRoot ?: return@setOnTouchListener false
+            val bounds = windowManager.currentWindowMetrics.bounds
+            val bubbleSize = dp(54)
+
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = params.x
+                    startY = params.y
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    dragging = false
+                    longPressTriggered = false
+                    mainHandler.postDelayed(longPressRunnable, 420L)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - downRawX).toInt()
+                    val dy = (event.rawY - downRawY).toInt()
+                    if (abs(dx) > dp(8) || abs(dy) > dp(8)) {
+                        dragging = true
+                        mainHandler.removeCallbacks(longPressRunnable)
+                    }
+                    if (dragging) {
+                        params.gravity = Gravity.TOP or Gravity.START
+                        params.x = (startX + dx).coerceIn(dp(6), (bounds.width() - bubbleSize - dp(6)).coerceAtLeast(dp(6)))
+                        params.y = (startY + dy).coerceIn(dp(32), (bounds.height() - bubbleSize - dp(48)).coerceAtLeast(dp(32)))
+                        bubbleY = params.y
+                        safeUpdateLayout(root, params)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    mainHandler.removeCallbacks(longPressRunnable)
+                    if (dragging) {
+                        // Snap cleanly to the nearest left or right edge
+                        val centerX = params.x + bubbleSize / 2
+                        bubbleOnRightEdge = centerX >= bounds.width() / 2
+                        params.x = if (bubbleOnRightEdge) {
+                            (bounds.width() - bubbleSize - dp(10)).coerceAtLeast(dp(10))
+                        } else {
+                            dp(10)
+                        }
+                        bubbleY = params.y
+                        safeUpdateLayout(root, params)
+                    } else if (!longPressTriggered && event.actionMasked == MotionEvent.ACTION_UP) {
+                        // Tap bubble -> expand to full Gemini Live pill
+                        AgentStateRepository.setOverlayCollapsed(false)
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+
+        bubbleView = wrapper
+        return wrapper
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun buildExpandedPill(): LinearLayout {
         val bg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(26).toFloat()
-            setColor(Color.argb(238, 12, 18, 34))
+            cornerRadius = dp(24).toFloat()
+            setColor(Color.argb(240, 12, 18, 34))
             setStroke(dp(1.5f), Color.argb(215, 56, 189, 248))
         }
         pillBackground = bg
 
         val root = LinearLayout(context).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            )
             orientation = LinearLayout.VERTICAL
             background = bg
             elevation = dp(12).toFloat()
             setPadding(dp(12), dp(10), dp(12), dp(10))
         }
 
-        // Top primary row: [Orb] [Badge + Live Narration + Subtext] [Mic] [Pause] [Stop]
         val mainRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
 
         val orb = GeminiLiveOrbView(context).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38)).apply {
                 marginEnd = dp(10)
+            }
+            isClickable = true
+            setOnClickListener {
+                // Tapping the orb tucks the pill into the compact bubble
+                if (latestState.pendingConfirmation == null) {
+                    AgentStateRepository.setOverlayCollapsed(true)
+                }
             }
         }
         orbView = orb
@@ -167,7 +293,7 @@ class LiveOverlayController(
         val textColumn = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(8)
+                marginEnd = dp(6)
             }
         }
 
@@ -189,7 +315,7 @@ class LiveOverlayController(
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
-            text = "Tap the mic or type a task to begin."
+            text = "Tap STEER to speak a command."
         }
         narrationText = narration
         textColumn.addView(narration)
@@ -206,10 +332,10 @@ class LiveOverlayController(
 
         mainRow.addView(textColumn)
 
-        // Action buttons
+        // Action row buttons: [STEER] [PAUSE] [STOP] [–]
         val mic = makeChipButton(
-            label = "MIC",
-            bgColor = Color.argb(220, 30, 58, 138),
+            label = "STEER",
+            bgColor = Color.argb(230, 30, 58, 138),
             textColor = Color.rgb(186, 230, 253),
         ) {
             AgentStateRepository.onMicRequested?.invoke()
@@ -217,7 +343,7 @@ class LiveOverlayController(
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 dp(34),
-            ).apply { marginEnd = dp(6) }
+            ).apply { marginEnd = dp(5) }
         }
         micButton = mic
         mainRow.addView(mic)
@@ -233,7 +359,7 @@ class LiveOverlayController(
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 dp(34),
-            ).apply { marginEnd = dp(6) }
+            ).apply { marginEnd = dp(5) }
         }
         pauseButton = pause
         mainRow.addView(pause)
@@ -245,6 +371,8 @@ class LiveOverlayController(
         ) {
             if (latestState.isRunning || latestState.phase == AgentPhase.LISTENING) {
                 AgentStateRepository.onStopRequested?.invoke()
+            } else if (latestState.alwaysOnBubble) {
+                AgentStateRepository.setOverlayCollapsed(true)
             } else {
                 AgentStateRepository.update { it.copy(overlayVisible = false, highlight = null) }
             }
@@ -252,14 +380,28 @@ class LiveOverlayController(
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 dp(34),
-            )
+            ).apply { marginEnd = dp(5) }
         }
         stopButton = stop
         mainRow.addView(stop)
 
+        val collapse = makeChipButton(
+            label = "–",
+            bgColor = Color.argb(210, 30, 41, 59),
+            textColor = Color.rgb(203, 213, 225),
+        ) {
+            if (latestState.pendingConfirmation == null) {
+                AgentStateRepository.setOverlayCollapsed(true)
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(dp(32), dp(34))
+        }
+        collapseButton = collapse
+        mainRow.addView(collapse)
+
         root.addView(mainRow)
 
-        // Confirmation row (hidden unless awaiting user approval for sensitive actions)
+        // Inline Safety Confirmation bar
         val confirm = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
@@ -279,7 +421,6 @@ class LiveOverlayController(
                 dp(36),
             ).apply { marginEnd = dp(8) }
         }
-        confirmCancelButton = cancelBtn
         confirm.addView(cancelBtn)
 
         val allowBtn = makeChipButton(
@@ -294,29 +435,18 @@ class LiveOverlayController(
                 dp(36),
             )
         }
-        confirmAllowButton = allowBtn
         confirm.addView(allowBtn)
 
         confirmRow = confirm
         root.addView(confirm)
 
-        val params = WindowManager.LayoutParams(
-            pillWidth,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT,
-        ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = dp(48)
-        }
-
-        // Allow vertical dragging of the pill so it never blocks a button the user wants to see
+        // Vertical drag on expanded pill
         var startY = 0
         var startTouchY = 0f
         var dragging = false
         root.setOnTouchListener { _, event ->
+            val params = containerParams ?: return@setOnTouchListener false
+            val host = containerRoot ?: return@setOnTouchListener false
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     startY = params.y
@@ -330,7 +460,8 @@ class LiveOverlayController(
                     if (dragging) {
                         val maxH = windowManager.currentWindowMetrics.bounds.height()
                         params.y = (startY + dy).coerceIn(dp(24), (maxH - dp(150)).coerceAtLeast(dp(48)))
-                        runCatching { windowManager.updateViewLayout(root, params) }
+                        pillY = params.y
+                        safeUpdateLayout(host, params)
                     }
                     dragging
                 }
@@ -338,14 +469,23 @@ class LiveOverlayController(
             }
         }
 
-        windowManager.addView(root, params)
         pillRoot = root
-        pillParams = params
+        return root
     }
 
     private fun applyStateOnMain(state: AgentUiState) {
-        edgeView?.updateState(state.phase, state.highlight)
+        // Force expand if a safety confirmation needs immediate user approval
+        val effectiveCollapsed = state.overlayCollapsed && state.pendingConfirmation == null
+
+        // Only show the full-screen glowing edge aura when actively running, listening, confirming, or highlighting
+        val edgePhase = if (effectiveCollapsed && state.phase == AgentPhase.IDLE) {
+            AgentPhase.IDLE
+        } else {
+            state.phase
+        }
+        edgeView?.updateState(edgePhase, state.highlight)
         orbView?.setPhase(state.phase)
+        bubbleOrbView?.setPhase(state.phase)
 
         val borderColor = when (state.phase) {
             AgentPhase.LISTENING -> Color.rgb(34, 211, 238)
@@ -353,9 +493,11 @@ class LiveOverlayController(
             AgentPhase.DONE -> Color.rgb(16, 185, 129)
             AgentPhase.ERROR -> Color.rgb(244, 63, 94)
             AgentPhase.PAUSED -> Color.rgb(148, 163, 184)
+            AgentPhase.IDLE -> Color.rgb(56, 189, 248)
             else -> Color.rgb(99, 102, 241)
         }
         pillBackground?.setStroke(dp(1.5f), borderColor)
+        bubbleBg?.setStroke(dp(2f), borderColor)
 
         val stepSuffix = if (state.currentStep > 0) " · STEP ${state.currentStep}/${state.maxSteps}" else ""
         badgeText?.text = "PIXELDIVE · ${state.phase.badge}$stepSuffix"
@@ -376,27 +518,86 @@ class LiveOverlayController(
         } else {
             View.GONE
         }
-        pauseButton?.text = if (state.phase == AgentPhase.PAUSED) "RESUME" else "PAUSE"
+        pauseButton?.text = if (state.phase == AgentPhase.PAUSED) "GO" else "PAUSE"
 
-        micButton?.text = if (state.phase == AgentPhase.LISTENING) "REC..." else "MIC"
-        stopButton?.text = if (running || state.phase == AgentPhase.LISTENING) "STOP" else "HIDE"
+        micButton?.text = if (state.phase == AgentPhase.LISTENING) "REC..." else "STEER"
+        stopButton?.text = when {
+            running || state.phase == AgentPhase.LISTENING -> "STOP"
+            state.alwaysOnBubble -> "TUCK"
+            else -> "HIDE"
+        }
+        collapseButton?.visibility = if (state.pendingConfirmation == null) View.VISIBLE else View.GONE
 
         val hasConfirm = state.pendingConfirmation != null
         confirmRow?.visibility = if (hasConfirm) View.VISIBLE else View.GONE
+
+        if (renderedCollapsed != effectiveCollapsed) {
+            renderedCollapsed = effectiveCollapsed
+            applyLayoutModeOnMain(forceUpdate = true)
+        }
+    }
+
+    private fun applyLayoutModeOnMain(forceUpdate: Boolean) {
+        val params = containerParams ?: return
+        val host = containerRoot ?: return
+        val bounds = windowManager.currentWindowMetrics.bounds
+        val collapsed = renderedCollapsed == true
+
+        bubbleView?.visibility = if (collapsed) View.VISIBLE else View.GONE
+        pillRoot?.visibility = if (collapsed) View.GONE else View.VISIBLE
+
+        if (collapsed) {
+            val bubbleSize = dp(54)
+            params.width = bubbleSize
+            params.height = bubbleSize
+            params.gravity = Gravity.TOP or Gravity.START
+            params.x = if (bubbleOnRightEdge) {
+                (bounds.width() - bubbleSize - dp(10)).coerceAtLeast(dp(10))
+            } else {
+                dp(10)
+            }
+            params.y = bubbleY.coerceIn(dp(32), (bounds.height() - bubbleSize - dp(48)).coerceAtLeast(dp(32)))
+        } else {
+            params.width = computePillWidth(bounds.width())
+            params.height = WindowManager.LayoutParams.WRAP_CONTENT
+            params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            params.x = 0
+            params.y = pillY.coerceIn(dp(24), (bounds.height() - dp(160)).coerceAtLeast(dp(48)))
+        }
+
+        if (forceUpdate) {
+            safeUpdateLayout(host, params)
+        }
     }
 
     private fun detachViews() {
-        edgeView?.let { runCatching { windowManager.removeView(it) } }
-        pillRoot?.let { runCatching { windowManager.removeView(it) } }
+        edgeView?.let { safeRemoveView(it) }
+        containerRoot?.let { safeRemoveView(it) }
         edgeView = null
+        containerRoot = null
+        containerParams = null
+        bubbleView = null
         pillRoot = null
-        pillParams = null
+    }
+
+    private fun safeUpdateLayout(view: View, params: WindowManager.LayoutParams) {
+        try {
+            windowManager.updateViewLayout(view, params)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun safeRemoveView(view: View) {
+        try {
+            windowManager.removeView(view)
+        } catch (_: Throwable) {
+        }
     }
 
     private fun computePillWidth(screenWidthPx: Int): Int {
-        val margin = dp(24)
-        val maxFoldPill = dp(520) // Comfortable width on unfolded Pixel 11 Pro Fold
-        return (screenWidthPx - margin).coerceIn(dp(280), maxFoldPill)
+        val margin = dp(20)
+        val maxFoldPill = dp(540)
+        return (screenWidthPx - margin).coerceIn(dp(290), maxFoldPill)
     }
 
     private fun makeChipButton(
@@ -413,11 +614,11 @@ class LiveOverlayController(
         return TextView(context).apply {
             text = label
             setTextColor(textColor)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             gravity = Gravity.CENTER
             background = bg
-            setPadding(dp(11), 0, dp(11), 0)
+            setPadding(dp(9), 0, dp(9), 0)
             isClickable = true
             isFocusable = false
             setOnClickListener { onClick() }

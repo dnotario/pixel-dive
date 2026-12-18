@@ -42,42 +42,115 @@ object ModelDownloader {
         ),
     )
 
+    fun presetById(id: String): GemmaModelPreset? = PRESETS.firstOrNull { it.id == id }
+
     fun modelsDir(context: Context): File {
         val dir = context.getExternalFilesDir("models") ?: File(context.filesDir, "models")
         if (!dir.exists()) dir.mkdirs()
         return dir
     }
 
-    suspend fun downloadPreset(context: Context, preset: GemmaModelPreset): Result<File> = withContext(Dispatchers.IO) {
+    /**
+     * Checks app models storage AND /sdcard/Download so any previously downloaded or adb-pushed
+     * preset is detected immediately without re-downloading.
+     */
+    fun findExistingPresetFile(context: Context, preset: GemmaModelPreset): File? {
+        val candidates = listOf(
+            File(modelsDir(context), preset.fileName),
+            File("/sdcard/Download", preset.fileName),
+            File("/sdcard/Downloads", preset.fileName),
+        )
+        return candidates.firstOrNull { it.isFile && it.length() > 500L * 1024L * 1024L }
+    }
+
+    fun partialBytesForPreset(context: Context, preset: GemmaModelPreset): Long {
+        val part = File(modelsDir(context), "${preset.fileName}.part")
+        return if (part.isFile) part.length() else 0L
+    }
+
+    fun clearPartialForPreset(context: Context, preset: GemmaModelPreset) {
+        val part = File(modelsDir(context), "${preset.fileName}.part")
+        if (part.exists()) part.delete()
+    }
+
+    /**
+     * Resumable download using HTTP Range headers. Preserves `.part` files on pause/cancel/drop
+     * so switching apps or temporary network loss never forces starting over from 0 MB.
+     */
+    suspend fun downloadPreset(
+        context: Context,
+        preset: GemmaModelPreset,
+        onProgress: ((downloadedBytes: Long, totalBytes: Long) -> Unit)? = null,
+    ): Result<File> = withContext(Dispatchers.IO) {
+        val existing = findExistingPresetFile(context, preset)
+        if (existing != null) {
+            AgentStateRepository.setModelPath(existing.absolutePath)
+            AgentStateRepository.update { it.copy(downloadState = ModelDownloadState()) }
+            return@withContext Result.success(existing)
+        }
+
         val destFile = File(modelsDir(context), preset.fileName)
         val partFile = File(modelsDir(context), "${preset.fileName}.part")
-
-        if (destFile.isFile && destFile.length() > 500L * 1024L * 1024L) {
-            AgentStateRepository.setModelPath(destFile.absolutePath)
-            AgentStateRepository.update { it.copy(downloadState = ModelDownloadState()) }
-            return@withContext Result.success(destFile)
-        }
+        val existingPartBytes = if (partFile.isFile) partFile.length() else 0L
 
         AgentStateRepository.update {
             it.copy(
                 downloadState = ModelDownloadState(
                     isDownloading = true,
                     modelLabel = preset.title,
-                    downloadedBytes = 0L,
+                    downloadedBytes = existingPartBytes,
                     totalBytes = -1L,
                 ),
             )
         }
 
         try {
-            val connection = openFollowingRedirects(preset.url)
-            val totalBytes = connection.contentLengthLong
-            var downloaded = 0L
+            var connection = openFollowingRedirects(preset.url, rangeStart = existingPartBytes)
+            var code = connection.responseCode
+
+            // If Range is unsatisfiable (416), reset partial file and start clean
+            var resumeOffset = existingPartBytes
+            var appendMode = false
+            if (code == HttpURLConnection.HTTP_PARTIAL) {
+                appendMode = resumeOffset > 0L
+            } else if (code == 416) {
+                connection.disconnect()
+                partFile.delete()
+                resumeOffset = 0L
+                appendMode = false
+                connection = openFollowingRedirects(preset.url, rangeStart = 0L)
+                code = connection.responseCode
+            } else if (code == HttpURLConnection.HTTP_OK) {
+                // Server ignored Range and sent the entire file from byte 0
+                resumeOffset = 0L
+                appendMode = false
+            }
+
+            if (code !in 200..299) {
+                connection.disconnect()
+                error("HTTP $code downloading model")
+            }
+
+            val remainingLength = connection.contentLengthLong
+            val totalBytes = if (remainingLength > 0L) resumeOffset + remainingLength else -1L
+            var downloaded = resumeOffset
             var lastUiUpdateMs = 0L
 
+            onProgress?.invoke(downloaded, totalBytes)
+            AgentStateRepository.update {
+                it.copy(
+                    downloadState = ModelDownloadState(
+                        isDownloading = true,
+                        modelLabel = preset.title,
+                        downloadedBytes = downloaded,
+                        totalBytes = totalBytes,
+                    ),
+                )
+            }
+
             connection.inputStream.use { input ->
-                FileOutputStream(partFile).use { output ->
-                    val buffer = ByteArray(64 * 1024)
+                FileOutputStream(partFile, appendMode).use { output ->
+                    val buffer = ByteArray(128 * 1024)
                     while (true) {
                         currentCoroutineContext().ensureActive()
                         val read = input.read(buffer)
@@ -85,8 +158,9 @@ object ModelDownloader {
                         output.write(buffer, 0, read)
                         downloaded += read
                         val now = System.currentTimeMillis()
-                        if (now - lastUiUpdateMs >= 200L) {
+                        if (now - lastUiUpdateMs >= 250L) {
                             lastUiUpdateMs = now
+                            onProgress?.invoke(downloaded, totalBytes)
                             AgentStateRepository.update {
                                 it.copy(
                                     downloadState = ModelDownloadState(
@@ -104,6 +178,10 @@ object ModelDownloader {
             }
             connection.disconnect()
 
+            if (totalBytes > 0L && downloaded < totalBytes) {
+                error("Connection closed early at ${downloaded / (1024 * 1024)} MB — tap Resume to continue.")
+            }
+
             if (destFile.exists()) destFile.delete()
             if (!partFile.renameTo(destFile)) {
                 partFile.copyTo(destFile, overwrite = true)
@@ -114,17 +192,18 @@ object ModelDownloader {
             AgentStateRepository.update { it.copy(downloadState = ModelDownloadState()) }
             Result.success(destFile)
         } catch (ce: CancellationException) {
-            partFile.delete()
+            // Keep partFile intact so the user can resume seamlessly!
             AgentStateRepository.update { it.copy(downloadState = ModelDownloadState()) }
             throw ce
         } catch (t: Throwable) {
-            partFile.delete()
+            // Keep partFile intact so the user can resume seamlessly!
             AgentStateRepository.update {
                 it.copy(
                     downloadState = ModelDownloadState(
                         isDownloading = false,
                         modelLabel = preset.title,
-                        error = t.message ?: "Download failed",
+                        downloadedBytes = if (partFile.isFile) partFile.length() else 0L,
+                        error = t.message ?: "Download paused — tap Resume to continue",
                     ),
                 )
             }
@@ -202,14 +281,21 @@ object ModelDownloader {
         }
     }
 
-    private fun openFollowingRedirects(startUrl: String, maxRedirects: Int = 8): HttpURLConnection {
+    private fun openFollowingRedirects(
+        startUrl: String,
+        rangeStart: Long,
+        maxRedirects: Int = 10,
+    ): HttpURLConnection {
         var current = startUrl
         repeat(maxRedirects) {
             val conn = (URL(current).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
-                connectTimeout = 20_000
-                readTimeout = 60_000
-                setRequestProperty("User-Agent", "PixelDive-Android/0.1")
+                connectTimeout = 25_000
+                readTimeout = 90_000
+                setRequestProperty("User-Agent", "PixelDive-Android/0.3")
+                if (rangeStart > 0L) {
+                    setRequestProperty("Range", "bytes=$rangeStart-")
+                }
             }
             val code = conn.responseCode
             if (code in 300..399) {
@@ -217,11 +303,8 @@ object ModelDownloader {
                     ?: error("Redirect $code without Location header")
                 conn.disconnect()
                 current = URL(URL(current), location).toString()
-            } else if (code in 200..299) {
-                return conn
             } else {
-                conn.disconnect()
-                error("HTTP $code downloading model")
+                return conn
             }
         }
         error("Too many redirects while downloading model")
