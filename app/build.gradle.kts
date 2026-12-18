@@ -11,8 +11,8 @@ android {
         applicationId = "com.pixeldive.app"
         minSdk = 33
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.3.0"
+        versionCode = 4
+        versionName = "0.3.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -21,14 +21,44 @@ android {
         }
     }
 
+    val ksPath = System.getenv("PIXELDIVE_KEYSTORE_PATH")
+    val ksPassword = System.getenv("PIXELDIVE_KEYSTORE_PASSWORD")
+    val ksAlias = System.getenv("PIXELDIVE_KEY_ALIAS")
+    val ksKeyPassword = System.getenv("PIXELDIVE_KEY_PASSWORD")
+    val hasPersistentKeystore = !ksPath.isNullOrBlank() &&
+        !ksPassword.isNullOrBlank() &&
+        !ksAlias.isNullOrBlank() &&
+        !ksKeyPassword.isNullOrBlank() &&
+        file(ksPath).isFile
+
+    signingConfigs {
+        if (hasPersistentKeystore) {
+            create("persistent") {
+                storeFile = file(ksPath!!)
+                storePassword = ksPassword
+                keyAlias = ksAlias
+                keyPassword = ksKeyPassword
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            if (hasPersistentKeystore) {
+                signingConfig = signingConfigs.getByName("persistent")
+            }
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasPersistentKeystore) {
+                signingConfigs.getByName("persistent")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 
