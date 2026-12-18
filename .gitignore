@@ -1,0 +1,22 @@
+# Gradle & Android build artifacts
+.gradle/
+build/
+app/build/
+captures/
+local.properties
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+
+# IDE
+.idea/
+*.iml
+.DS_Store
+
+# Model weights (never commit multi-GB .litertlm files)
+*.litertlm
+*.task
+*.tflite
+models/

@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">PixelDive</string>
+    <string name="accessibility_service_label">PixelDive On-Device Controller</string>
+    <string name="accessibility_service_description">Allows PixelDive to see your screen locally with Gemma 4, draw the Gemini Live-style status overlay, and tap or type on your behalf. All processing stays 100% on your Pixel.</string>
+</resources>
